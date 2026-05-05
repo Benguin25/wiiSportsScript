@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Wii Sports Home Run Derby - Auto-Swing Bot
+Flappy Bird Auto-Player
 
-Captures the Dolphin window, tracks the baseball with OpenCV,
-and presses W when the ball enters the swing zone.
+Captures the browser window, finds the bird (yellow) and pipes (green)
+with OpenCV, then presses Space to flap when the bird drops below the gap.
 
 Usage:
     python bot.py              # normal mode
-    python bot.py --debug      # shows live CV overlay window
-    python bot.py --calibrate  # debug mode, no key presses (for tuning)
+    python bot.py --debug      # live CV overlay window
+    python bot.py --calibrate  # debug overlay, no key presses
 """
 
 import sys
@@ -18,221 +18,215 @@ import subprocess
 import cv2
 import numpy as np
 import mss
-from pynput.keyboard import Controller
+from pynput.keyboard import Key, Controller
 
 # ---------------------------------------------------------------------------
-# Config — tweak these to tune timing and detection
+# Config — tune these if detection is off
 # ---------------------------------------------------------------------------
 
-SWING_KEY = "w"
+# Time between allowed flaps (seconds). Too low = Flappy Bird ignores input.
+FLAP_COOLDOWN = 0.13
 
-# How many seconds to wait before allowing another swing (pitch interval)
-SWING_COOLDOWN = 2.8
+# If bird_y is more than this many pixels BELOW gap center → flap.
+# Lower = bot flaps more aggressively. Raise if bird oscillates up and down.
+FLAP_THRESHOLD = 15
 
-# Swing zone: when the ball's X position (as a fraction of the capture width)
-# drops below this value, the bot swings. Lower = swing later (closer to batter).
-# Tune this first — see --calibrate mode.
-SWING_X_FRACTION = 0.38
+# Minimum contour area (px²) to count as a pipe. Filters out small noise.
+PIPE_MIN_AREA = 1200
 
-# Capture sub-region inside the Dolphin window (fractions of window size).
-# The ball travels through the middle band of the screen.
-CAP_X_START = 0.10
-CAP_X_END   = 0.90
-CAP_Y_START = 0.28
-CAP_Y_END   = 0.72
+# Bird color (HSV) — yellow / orange-yellow
+BIRD_HSV_LOWER = np.array([15,  100, 150], dtype=np.uint8)
+BIRD_HSV_UPPER = np.array([40,  255, 255], dtype=np.uint8)
 
-# Ball color mask (HSV). The baseball is white/cream.
-# Widen the S range if lighting makes it more grey.
-BALL_HSV_LOWER = np.array([0,   0, 170], dtype=np.uint8)
-BALL_HSV_UPPER = np.array([180, 55, 255], dtype=np.uint8)
-
-# Ball size limits in pixels (within the capture region).
-# Increase MAX_RADIUS if the ball looks huge at close range.
-BALL_MIN_RADIUS = 7
-BALL_MAX_RADIUS = 38
-
-# Minimum number of consecutive frames the ball must move left before we
-# consider it a real pitch (filters out false positives).
-MIN_TRACKING_FRAMES = 2
+# Pipe color (HSV) — green (covers most Flappy Bird clone shades)
+PIPE_HSV_LOWER = np.array([35,  60,  30],  dtype=np.uint8)
+PIPE_HSV_UPPER = np.array([90,  255, 220], dtype=np.uint8)
 
 # ---------------------------------------------------------------------------
-# Internals
-# ---------------------------------------------------------------------------
 
-DEBUG    = "--debug"    in sys.argv
+DEBUG     = "--debug"     in sys.argv
 CALIBRATE = "--calibrate" in sys.argv
 
 keyboard = Controller()
 
 
-def find_dolphin_window() -> dict | None:
-    """Return mss-style monitor dict for the Dolphin window via xdotool."""
-    try:
-        raw = subprocess.check_output(
-            ["xdotool", "search", "--class", "dolphin-emu"],
-            stderr=subprocess.DEVNULL,
-        ).decode().strip()
+# ---------------------------------------------------------------------------
+# Window detection
+# ---------------------------------------------------------------------------
 
-        if not raw:
-            # Fallback: search by window name
+BROWSER_CLASSES = [
+    "Google-chrome", "Chromium", "chromium-browser",
+    "Brave-browser", "firefox", "Firefox",
+]
+
+def find_browser_window() -> dict | None:
+    for cls in BROWSER_CLASSES:
+        try:
             raw = subprocess.check_output(
-                ["xdotool", "search", "--name", "Dolphin"],
+                ["xdotool", "search", "--class", cls],
                 stderr=subprocess.DEVNULL,
             ).decode().strip()
+            if not raw:
+                continue
+            wid = raw.split("\n")[0]
+            geo = subprocess.check_output(
+                ["xdotool", "getwindowgeometry", "--shell", wid],
+                stderr=subprocess.DEVNULL,
+            ).decode()
+            info: dict[str, int] = {}
+            for line in geo.strip().split("\n"):
+                k, v = line.split("=")
+                info[k] = int(v)
+            print(f"[*] Found browser: {cls} (xdotool id={wid})")
+            return {
+                "left": info["X"], "top": info["Y"],
+                "width": info["WIDTH"], "height": info["HEIGHT"],
+            }
+        except Exception:
+            continue
+    return None
 
-        wid = raw.split("\n")[0]
 
-        geo = subprocess.check_output(
-            ["xdotool", "getwindowgeometry", "--shell", wid],
-            stderr=subprocess.DEVNULL,
-        ).decode()
+# ---------------------------------------------------------------------------
+# CV helpers
+# ---------------------------------------------------------------------------
 
-        info: dict[str, int] = {}
-        for line in geo.strip().split("\n"):
-            k, v = line.split("=")
-            info[k] = int(v)
+def find_bird(frame: np.ndarray) -> tuple[int, int] | None:
+    """Return (bird_x, bird_y) center, or None."""
+    hsv  = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, BIRD_HSV_LOWER, BIRD_HSV_UPPER)
 
-        return {
-            "left":   info["X"],
-            "top":    info["Y"],
-            "width":  info["WIDTH"],
-            "height": info["HEIGHT"],
-        }
-    except Exception as exc:
-        print(f"[warn] xdotool window search failed: {exc}")
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
         return None
 
+    best = max(contours, key=cv2.contourArea)
+    if cv2.contourArea(best) < 80:   # too small → noise
+        return None
 
-def build_capture_region(win: dict) -> dict:
-    """Compute the sub-region of the Dolphin window to capture."""
-    left   = win["left"]   + int(win["width"]  * CAP_X_START)
-    top    = win["top"]    + int(win["height"] * CAP_Y_START)
-    width  = int(win["width"]  * (CAP_X_END - CAP_X_START))
-    height = int(win["height"] * (CAP_Y_END - CAP_Y_START))
-    return {"left": left, "top": top, "width": width, "height": height}
+    x, y, w, h = cv2.boundingRect(best)
+    return (x + w // 2, y + h // 2)
 
 
-def detect_ball(frame: np.ndarray) -> tuple[int, int, int] | None:
+def find_gap(frame: np.ndarray, bird_x: int) -> tuple[int, int] | None:
     """
-    Find the baseball in a BGR frame.
-    Returns (x, y, radius) of the best candidate, or None.
+    Return (gap_center_y, pipe_center_x) for the next pipe pair ahead of the
+    bird, or None if no valid pair is found.
     """
     hsv  = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, BALL_HSV_LOWER, BALL_HSV_UPPER)
+    mask = cv2.inRange(hsv, PIPE_HSV_LOWER, PIPE_HSV_UPPER)
 
-    # Remove noise, fill small gaps
-    k    = np.ones((3, 3), np.uint8)
-    mask = cv2.erode(mask, k, iterations=1)
-    mask = cv2.dilate(mask, k, iterations=2)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    circles = cv2.HoughCircles(
-        mask,
-        cv2.HOUGH_GRADIENT,
-        dp=1.2,
-        minDist=40,
-        param1=50,
-        param2=12,
-        minRadius=BALL_MIN_RADIUS,
-        maxRadius=BALL_MAX_RADIUS,
-    )
+    pipes = []
+    for c in contours:
+        if cv2.contourArea(c) < PIPE_MIN_AREA:
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        cx = x + w // 2
+        if cx > bird_x:                    # only pipes ahead of bird
+            pipes.append((cx, x, y, w, h))
 
-    if circles is None:
+    if len(pipes) < 2:
         return None
 
-    circles = np.uint16(np.around(circles[0]))
+    # Find the x of the nearest upcoming pipe column
+    nearest_x = min(p[0] for p in pipes)
 
-    # Filter: ignore circles too close to the left edge (batter body)
-    # and prefer the one that's rightmost (newest ball position)
-    valid = [c for c in circles if c[0] > 30]
-    if not valid:
+    # Grab both pipes in that column (allow ±80px horizontal tolerance)
+    pair = [p for p in pipes if abs(p[0] - nearest_x) < 80]
+    if len(pair) < 2:
         return None
 
-    best = max(valid, key=lambda c: c[0])  # rightmost = freshest position
-    return (int(best[0]), int(best[1]), int(best[2]))
+    # Sort by y: index 0 = top pipe, index 1 = bottom pipe
+    pair.sort(key=lambda p: p[2])
+
+    top_bottom = pair[0][2] + pair[0][4]   # y + h of top pipe → bottom edge
+    bot_top    = pair[1][2]                 # y of bottom pipe → top edge
+
+    if bot_top <= top_bottom:              # pipes overlap — bad detection
+        return None
+
+    gap_center_y = (top_bottom + bot_top) // 2
+    return (gap_center_y, nearest_x)
 
 
-def do_swing() -> None:
-    keyboard.press(SWING_KEY)
-    time.sleep(0.06)
-    keyboard.release(SWING_KEY)
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def do_flap() -> None:
+    keyboard.press(Key.space)
+    time.sleep(0.05)
+    keyboard.release(Key.space)
 
 
 def main() -> None:
-    mode = "CALIBRATE (no swings)" if CALIBRATE else "NORMAL"
-    print(f"[*] Wii Sports HR Derby Bot — mode: {mode}")
-    print("[*] Searching for Dolphin window...")
+    mode = "CALIBRATE (no flaps)" if CALIBRATE else "NORMAL"
+    print(f"[*] Flappy Bird Bot — {mode}")
+    print("[*] Searching for browser window...")
 
-    win = find_dolphin_window()
+    win = find_browser_window()
     if win is None:
-        # Manual fallback: assume full screen
-        print("[warn] Dolphin window not found. Using full 1920x1080 screen.")
-        print("[warn] If Dolphin is not fullscreen, edit 'win' manually in the script.")
+        print("[warn] Browser not found — falling back to full 1920×1080 screen.")
+        print("[warn] If the game is in a window, set win manually in the script.")
         win = {"left": 0, "top": 0, "width": 1920, "height": 1080}
     else:
-        print(f"[*] Dolphin window: {win}")
+        print(f"[*] Window: {win}")
 
-    region   = build_capture_region(win)
-    swing_x  = int(region["width"] * SWING_X_FRACTION)
+    print("[*] Click the game to focus it, then start playing. Ctrl+C to stop.\n")
 
-    print(f"[*] Capture region: {region}")
-    print(f"[*] Swing trigger: ball x < {swing_x}px  ({SWING_X_FRACTION:.0%} of capture width)")
-    print("[*] Running — focus Dolphin, then let pitches come. Ctrl+C to stop.\n")
-
-    last_swing    = 0.0
-    last_ball_x: int | None = None
-    tracking_frames = 0  # consecutive frames where ball moves left
+    last_flap = 0.0
 
     with mss.mss() as sct:
         while True:
-            raw   = sct.grab(region)
+            raw   = sct.grab(win)
             frame = cv2.cvtColor(np.array(raw), cv2.COLOR_BGRA2BGR)
-            ball  = detect_ball(frame)
             now   = time.time()
 
-            if ball is not None:
-                bx, by, br = ball
+            bird = find_bird(frame)
 
-                moving_left = last_ball_x is not None and bx < last_ball_x
-                if moving_left:
-                    tracking_frames += 1
+            if bird is None:
+                if DEBUG or CALIBRATE:
+                    cv2.imshow("Flappy Bot", frame)
+                    cv2.waitKey(1)
+                continue
+
+            bird_x, bird_y = bird
+            gap = find_gap(frame, bird_x)
+
+            if DEBUG or CALIBRATE:
+                vis = frame.copy()
+                cv2.circle(vis, (bird_x, bird_y), 10, (0, 220, 255), 2)
+                if gap is not None:
+                    gap_y, pipe_x = gap
+                    cv2.line(vis, (pipe_x - 40, gap_y), (pipe_x + 40, gap_y), (0, 255, 0), 2)
+                    diff = bird_y - gap_y
+                    cv2.putText(
+                        vis,
+                        f"bird=({bird_x},{bird_y})  gap_y={gap_y}  diff={diff:+d}",
+                        (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2,
+                    )
                 else:
-                    tracking_frames = 0
+                    cv2.putText(vis, "no gap found", (10, 28),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                cv2.imshow("Flappy Bot", vis)
+                cv2.waitKey(1)
 
-                last_ball_x = bx
+            if gap is None:
+                continue
 
-                if CALIBRATE or DEBUG:
-                    vis = frame.copy()
-                    cv2.circle(vis, (bx, by), br, (0, 255, 0), 2)
-                    cv2.circle(vis, (bx, by), 2,  (0, 255, 0), 3)
-                    cv2.line(vis, (swing_x, 0), (swing_x, region["height"]), (0, 0, 255), 2)
-                    label = f"ball x={bx} frames={tracking_frames}"
-                    cv2.putText(vis, label, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                    cv2.imshow("HR Bot Debug", vis)
-                    cv2.waitKey(1)
+            gap_y, _ = gap
+            too_low      = bird_y > gap_y + FLAP_THRESHOLD
+            cooldown_ok  = (now - last_flap) > FLAP_COOLDOWN
 
-                cooldown_ok = (now - last_swing) > SWING_COOLDOWN
-                confirmed   = tracking_frames >= MIN_TRACKING_FRAMES
-
-                if bx < swing_x and moving_left and cooldown_ok and confirmed:
-                    if CALIBRATE:
-                        print(f"[calibrate] Would swing here — ball x={bx}, y={by}, r={br}")
-                    else:
-                        print(f"[swing] Ball at x={bx} — pressing {SWING_KEY!r}")
-                        do_swing()
-                    last_swing      = now
-                    tracking_frames = 0
-                    last_ball_x     = None
-
-            else:
-                tracking_frames = 0
-                last_ball_x     = None
-
-                if (CALIBRATE or DEBUG) and cv2.getWindowProperty("HR Bot Debug", cv2.WND_PROP_VISIBLE) >= 1:
-                    vis = frame.copy()
-                    cv2.line(vis, (swing_x, 0), (swing_x, region["height"]), (0, 0, 255), 2)
-                    cv2.putText(vis, "no ball", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-                    cv2.imshow("HR Bot Debug", vis)
-                    cv2.waitKey(1)
+            if too_low and cooldown_ok:
+                if CALIBRATE:
+                    print(f"[calibrate] Would flap — bird_y={bird_y} gap_y={gap_y} diff={bird_y - gap_y:+d}")
+                else:
+                    print(f"[flap] bird_y={bird_y} gap_y={gap_y} diff={bird_y - gap_y:+d}")
+                    do_flap()
+                last_flap = now
 
 
 if __name__ == "__main__":

@@ -1,17 +1,14 @@
-# Wii Sports Home Run Derby Bot
+# Flappy Bird Auto-Player
 
-Watches your Dolphin window with OpenCV and presses **W** to swing when the baseball enters the hit zone.
+Watches your browser window with OpenCV — finds the yellow bird and green pipes, then presses **Space** to flap at the right moment.
 
 ---
 
 ## Requirements
 
 - Python 3.10+
-- `xdotool` (for auto-detecting the Dolphin window)
-- Dolphin running at **1920×1080 windowed**
-- W key mapped to Wiimote shake/swing in Dolphin's controller settings
+- `xdotool` (auto-detects your browser window)
 
-Install `xdotool` if you don't have it:
 ```bash
 sudo apt install xdotool       # Debian/Ubuntu
 sudo pacman -S xdotool         # Arch
@@ -28,75 +25,69 @@ pip install -r requirements.txt
 
 ---
 
-## Dolphin Key Mapping
-
-In Dolphin → Controllers → Wiimote 1 → Configure:
-
-- Find **Shake** (or **Shake X / Shake Y / Shake Z**) and bind it to **W**
-- This simulates the Wiimote swing motion
-
----
-
 ## Running
 
-### Normal mode
+1. Open a **browser-based Flappy Bird clone** and navigate to the game
+2. Open a terminal and run the bot
+3. **Click the game window** to make sure it's focused
+4. Start the game (press Space once manually) — the bot takes over from there
+
 ```bash
 python bot.py
 ```
-Focus the Dolphin window, start a Home Run Derby game, and let pitches come. The bot will press W automatically.
 
-### Debug mode (shows live CV overlay)
-```bash
-python bot.py --debug
-```
-Opens a second window showing what the bot sees: the detected ball (green circle) and the swing trigger line (red vertical line).
-
-### Calibrate mode (no key presses)
-```bash
-python bot.py --calibrate
-```
-Same as debug, but **never actually presses W**. Use this to find the right `SWING_X_FRACTION` value before going live.
-
-Stop the bot anytime with **Ctrl+C**.
+The bot prints a line every time it flaps so you can see it working.
 
 ---
 
-## Tuning (if you're not getting home runs)
+## Modes
 
-Open `bot.py` and adjust the constants near the top:
+### Debug mode — see what the bot sees
+```bash
+python bot.py --debug
+```
+Opens a second window with the CV overlay:
+- **Yellow circle** = detected bird
+- **Green horizontal line** = gap center between pipes
 
-| Constant | Default | Effect |
+Use this to confirm detection is working before going live.
+
+### Calibrate mode — overlay without any key presses
+```bash
+python bot.py --calibrate
+```
+Same overlay, but the bot never actually presses Space. Prints "Would flap" messages so you can see the decision logic without it interfering with your game.
+
+**Ctrl+C** stops the bot in any mode.
+
+---
+
+## Tuning
+
+Edit the constants near the top of `bot.py`:
+
+| Constant | Default | What it does |
 |---|---|---|
-| `SWING_X_FRACTION` | `0.38` | Lower = swing later (closer to batter). Raise = swing earlier. |
-| `SWING_COOLDOWN` | `2.8` | Seconds between allowed swings. Raise if double-swinging. |
-| `BALL_MIN_RADIUS` | `7` | Raise if detecting too many false balls. |
-| `BALL_HSV_LOWER/UPPER` | white range | Expand S range if the ball isn't being detected. |
+| `FLAP_THRESHOLD` | `15` | Pixels below gap center before flapping. Lower = flaps sooner/more aggressively. |
+| `FLAP_COOLDOWN` | `0.13` | Min seconds between flaps. Raise if you see double-flaps. |
+| `PIPE_MIN_AREA` | `1200` | Minimum contour area to count as a pipe. Raise if random stuff is being detected as pipes. |
 
-**Recommended calibration workflow:**
-1. Run `python bot.py --calibrate`
-2. Watch the green circle — confirm it's tracking the ball correctly
-3. Note the `ball x=` value printed when the ball is at the ideal swing point
-4. Convert that to a fraction: `x / capture_width` and set as `SWING_X_FRACTION`
-5. Switch to normal mode and test
+**If the bird isn't detected:** run `--debug` and check if the yellow circle appears. If not, your clone's bird might be a different shade — adjust `BIRD_HSV_LOWER/UPPER` in the script. The H channel is hue (0–180 in OpenCV), S is saturation, V is brightness.
+
+**If pipes aren't detected:** similarly check `PIPE_HSV_LOWER/UPPER`. Most green Flappy Bird pipes fall in H=35–90.
 
 ---
 
 ## Troubleshooting
 
-**Bot doesn't find the Dolphin window**
-- Make sure Dolphin is open before starting the bot
-- Try renaming the xdotool search: edit `find_dolphin_window()` and change the `--name` search string to match your Dolphin window title exactly (check with `xdotool search --name Dolphin`)
-- As a fallback the bot uses full 1920×1080 screen capture — this works if Dolphin is at position (0, 0)
+**Bot doesn't find browser window**
+The script tries Chrome, Chromium, Brave, and Firefox via xdotool. If yours isn't matched, check your window class:
+```bash
+xdotool search --name "" | xargs -I{} xdotool getwindowclassname {} 2>/dev/null | sort -u
+```
+Then add the class name to `BROWSER_CLASSES` in `bot.py`.
 
-**Ball not being detected (green circle never appears in debug)**
-- Run `--debug` and look at the overlay to see what the bot captures
-- The ball is white — if the in-game lighting makes it look grey/yellow, widen the HSV range by lowering `BALL_HSV_LOWER[2]` (brightness floor) or raising `BALL_HSV_UPPER[1]` (saturation ceiling)
+As a fallback, the bot captures the full 1920×1080 screen — this works if your browser is maximized.
 
-**Bot swings but misses / gets foul balls**
-- Adjust `SWING_X_FRACTION`: lower values swing later, higher values swing earlier
-- Home runs typically hit when the ball is roughly 35–40% from the left of the capture area
-
-**W key press not registering in Dolphin**
-- Dolphin must be the focused window when the bot runs
-- Click on Dolphin to focus it before pitches come
-- On some Linux setups `pynput` needs X11 access — run from a terminal, not SSH
+**Space presses not registering**
+The game window must be **focused** (clicked). Click the game tab in your browser before the bot starts flapping. On some Linux setups with Wayland you may need to run under XWayland.
